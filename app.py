@@ -96,17 +96,26 @@ def key_status_label(api_key: str | None) -> str:
 
 
 def format_openai_error(exc: Exception) -> str:
+    """Return operator guidance without echoing raw SDK text (may contain key fragments)."""
     text = str(exc)
     lower = text.lower()
     if "401" in text or "invalid_api_key" in lower or "expired" in lower or "incorrect api key" in lower:
         return (
-            f"{text}\n\n"
-            "OpenAI rejected this key. In Streamlit Cloud → App settings → Secrets, paste ONLY:\n"
+            "OpenAI rejected the API key (unauthorized/expired). "
+            "In Streamlit Cloud → App settings → Secrets, set ONLY:\n"
             'OPENAI_API_KEY = "sk-..."\n'
             "Use a newly created key from platform.openai.com/api-keys, click Save, "
             "then ⋮ → Reboot app. Do not reuse an expired/revoked key."
         )
-    return text
+    if "429" in text or "rate" in lower or "quota" in lower:
+        return (
+            "OpenAI rate limit or quota was hit. Wait a moment, check billing/usage "
+            "on platform.openai.com, then try again."
+        )
+    return (
+        "The OpenAI request failed. Check Streamlit Secrets, reboot the app, "
+        "and retry. Details are not shown here to avoid leaking credentials."
+    )
 
 
 @st.cache_resource
