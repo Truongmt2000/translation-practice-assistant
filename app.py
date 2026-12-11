@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -90,13 +91,22 @@ def openai_client(api_key: str) -> OpenAI:
     return OpenAI(api_key=api_key)
 
 
+def key_fingerprint(api_key: str | None) -> str:
+    """Safe identity for the loaded secret (not reversible to the key)."""
+    if not api_key:
+        return "none"
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:10]
+    prefix = "sk-proj" if api_key.startswith("sk-proj-") else ("sk" if api_key.startswith("sk-") else "other")
+    return f"{prefix}:{digest}:len{len(api_key)}"
+
+
 def key_status_label(api_key: str | None) -> str:
     if not api_key:
         return "missing"
     # Never print key characters on a public Streamlit page.
     if api_key.startswith("sk-"):
-        return "loaded from secrets"
-    return "loaded from secrets (unexpected format — expected sk-…)"
+        return f"loaded from secrets ({key_fingerprint(api_key)})"
+    return f"loaded from secrets (unexpected format; {key_fingerprint(api_key)})"
 
 
 def _redact_secrets(text: str) -> str:
@@ -328,12 +338,25 @@ with st.sidebar:
     )
     if api_key:
         st.success(f"OpenAI API key {key_status_label(api_key)}")
-        st.caption("If OpenAI still returns 401/expired: create a brand-new key, update Secrets, then Reboot app.")
+        st.caption(
+            "Fingerprint changes only when Streamlit Secrets actually change. "
+            "If it stays the same after Save+Reboot, the new key was not applied."
+        )
     else:
         st.error(
             "OpenAI API key not found. In Streamlit Cloud → Settings → Secrets use exactly:\n"
             'OPENAI_API_KEY = "sk-..."'
         )
+    if st.button("Test OpenAI connection"):
+        if not api_key:
+            st.error("No key loaded from secrets.")
+        else:
+            try:
+                probe = openai_client(api_key)
+                probe.embeddings.create(model=EMBEDDING_MODEL, input="ping")
+                st.success(f"OpenAI OK ({key_fingerprint(api_key)}). You can Build the knowledge base.")
+            except Exception as exc:
+                st.error(format_openai_error(exc))
     st.metric("Handbook files", len(list(DOCS_DIR.glob('*.txt'))) if DOCS_DIR.exists() else 0)
     st.metric("Prepared chunks", len(records))
     st.metric("Stored in ChromaDB", collection.count())
