@@ -89,9 +89,10 @@ def openai_client(api_key: str) -> OpenAI:
 def key_status_label(api_key: str | None) -> str:
     if not api_key:
         return "missing"
+    # Never print key characters on a public Streamlit page.
     if api_key.startswith("sk-"):
-        return f"loaded ({api_key[:7]}…{api_key[-4:]}, len={len(api_key)})"
-    return f"loaded (unexpected format, len={len(api_key)})"
+        return "loaded from secrets"
+    return "loaded from secrets (unexpected format — expected sk-…)"
 
 
 def format_openai_error(exc: Exception) -> str:
