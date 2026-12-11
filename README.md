@@ -1,21 +1,67 @@
-# Translation Practice Assistant
+# Translation Practice Assistant (RAG)
 
-A lightweight, static English-to-Vietnamese practice app. Work through eight practical translation drills based on the translation-practice handbook, compare your answer with a Vietnamese reference, and self-rate each phrase. This is reflective practice—not automatic or AI grading.
+Streamlit RAG knowledge assistant for a small translation practice. It answers questions about quoting, files, quality, billing, and client communication using only the approved handbook `.txt` documents.
+
+**Live app:** https://translation-practice-assistant-ulpzunrrtpfjaom7ne4nws.streamlit.app/
+
+## Repository contents
+
+| Path | Role |
+|------|------|
+| `app.py` | Streamlit UI, embeddings, ChromaDB retrieval, grounded generation, citations, chat history |
+| `document_processing.py` | Document load / clean / chunk utilities |
+| `requirements.txt` | Python dependencies for Streamlit Cloud / local run |
+| `01_*.txt` … `05_*.txt` | Approved knowledge-base handbook sections |
+| `.gitignore` | Excludes secrets, local ChromaDB, virtualenvs |
+| `submission/` | Canvas upload package (PDF report + code zip) |
+
+Optional static practice UI (`index.html`, `app.js`, `styles.css`) is separate from the RAG Streamlit app.
+
+## Requirements
+
+```text
+streamlit
+openai
+chromadb
+pandas
+numpy
+```
+
+## Secrets (do not commit)
+
+Put the OpenAI key only in Streamlit secrets (local or Cloud):
+
+```toml
+# .streamlit/secrets.toml  — gitignored
+OPENAI_API_KEY = "your-key-here"
+```
+
+Never commit `.streamlit/secrets.toml`, `.env`, API keys, or passwords.
 
 ## Run locally
 
-Open `index.html` in a browser, or serve the repository root:
-
-```powershell
-python -m http.server 8000
+```bash
+pip install -r requirements.txt
+streamlit run app.py
 ```
 
-Then visit `http://localhost:8000`. The app has no build step, backend, API, or secrets. Mastered phrases are saved in this browser's local storage.
+1. Confirm the sidebar shows an API key loaded from secrets.
+2. Click **Build / refresh knowledge base**.
+3. Ask handbook questions. Answers cite sources; chat history stays in the session.
 
-## Deploy
+## Deployment (Streamlit Community Cloud)
 
-GitHub Actions publishes the static files to GitHub Pages when the deployment branch is updated. The workflow copies only `index.html`, `styles.css`, and `app.js` into the Pages artifact.
+1. App points at this GitHub repo, main file `app.py`.
+2. Add `OPENAI_API_KEY` under **Settings → Secrets**.
+3. Keep the app **public** so the submitted URL works without login.
+4. After deploy, open the public URL, build the knowledge base once, then test retrieval + citations.
 
-## Content and feedback
+## Knowledge base
 
-The exercises are based on the five handbook sections in the root directory. Reference answers are example translations; learners can choose **I got it** or **Practice again** after comparing their work. Different translations may also be correct.
+Five approved handbook files:
+
+- `01_intake_and_quoting.txt`
+- `02_files_and_confidentiality.txt`
+- `03_quality_and_delivery.txt`
+- `04_billing_and_revisions.txt`
+- `05_client_communication.txt`

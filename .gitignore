@@ -1,0 +1,35 @@
+# Secrets and credentials — never commit
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local vector store / runtime
+capstone_chroma_db/
+chroma/
+*.chroma
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local notebooks / exports
+*.log
+.ipynb_checkpoints/
