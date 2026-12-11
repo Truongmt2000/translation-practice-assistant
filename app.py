@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -9,6 +11,8 @@ import streamlit as st
 from openai import OpenAI
 
 from document_processing import load_chunks, resolve_docs_dir
+
+logger = logging.getLogger(__name__)
 
 APP_NAME = "Translation Practice Assistant"
 APP_PURPOSE = (
@@ -95,27 +99,50 @@ def key_status_label(api_key: str | None) -> str:
     return "loaded from secrets (unexpected format — expected sk-…)"
 
 
+def _redact_secrets(text: str) -> str:
+    # Redact OpenAI-style secrets and long bearer-looking tokens.
+    text = re.sub(r"sk-[A-Za-z0-9_\-]{8,}", "[redacted]", text)
+    text = re.sub(r"(?i)(api[_-]?key|token|bearer)\s*[:=]\s*\S+", r"\1=[redacted]", text)
+    return text
+
+
 def format_openai_error(exc: Exception) -> str:
-    """Return operator guidance without echoing raw SDK text (may contain key fragments)."""
+    """Map failures to safe UI text; log full details server-side only."""
     text = str(exc)
     lower = text.lower()
-    if "401" in text or "invalid_api_key" in lower or "expired" in lower or "incorrect api key" in lower:
+    logger.exception("App failure while talking to OpenAI or building the knowledge base")
+    if (
+        "401" in text
+        or "invalid_api_key" in lower
+        or "expired" in lower
+        or "incorrect api key" in lower
+        or "missing from secrets" in lower
+    ):
         return (
-            "OpenAI rejected the API key (unauthorized/expired). "
+            "OpenAI rejected the API key (unauthorized/expired/missing). "
             "In Streamlit Cloud → App settings → Secrets, set ONLY:\n"
             'OPENAI_API_KEY = "sk-..."\n'
             "Use a newly created key from platform.openai.com/api-keys, click Save, "
             "then ⋮ → Reboot app. Do not reuse an expired/revoked key."
         )
-    if "429" in text or "rate" in lower or "quota" in lower:
+    if "429" in text or "rate limit" in lower or "quota" in lower or "insufficient_quota" in lower:
         return (
             "OpenAI rate limit or quota was hit. Wait a moment, check billing/usage "
             "on platform.openai.com, then try again."
         )
-    return (
-        "The OpenAI request failed. Check Streamlit Secrets, reboot the app, "
-        "and retry. Details are not shown here to avoid leaking credentials."
-    )
+    if "timeout" in lower or "timed out" in lower:
+        return "The request timed out. Try again in a moment."
+    if "model" in lower and ("not found" in lower or "does not exist" in lower or "access" in lower):
+        return (
+            "The configured OpenAI model is unavailable for this account. "
+            "Check model access on platform.openai.com, then retry."
+        )
+    if "chroma" in lower:
+        return "The local vector store failed. Reboot the app and click Build / refresh knowledge base."
+    safe = _redact_secrets(text)
+    if len(safe) > 280:
+        safe = safe[:280] + "…"
+    return f"{type(exc).__name__}: {safe}"
 
 
 @st.cache_resource
