@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -44,19 +45,67 @@ DISTANCE_THRESHOLD = 1.20
 st.set_page_config(page_title=APP_NAME, page_icon="📚", layout="wide")
 
 
+def _normalize_secret(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().strip('"').strip("'")
+    if not text or text.lower() in {"your-key-here", "sk-...", "none", "null"}:
+        return None
+    return text
+
+
 def read_api_key() -> str | None:
+    """Load OpenAI key from Streamlit secrets or environment (never from source)."""
+    candidates: list[Any] = []
     try:
-        key = st.secrets.get("OPENAI_API_KEY")
+        secrets = st.secrets
+        candidates.append(secrets.get("OPENAI_API_KEY"))
+        # Common alternate layouts people paste into Cloud Secrets
+        if "openai" in secrets:
+            openai_block = secrets["openai"]
+            if hasattr(openai_block, "get"):
+                candidates.append(openai_block.get("api_key"))
+                candidates.append(openai_block.get("OPENAI_API_KEY"))
+            elif isinstance(openai_block, dict):
+                candidates.append(openai_block.get("api_key"))
+                candidates.append(openai_block.get("OPENAI_API_KEY"))
+            else:
+                candidates.append(openai_block)
     except Exception:
-        return None
-    if not key or not str(key).strip():
-        return None
-    return str(key).strip()
+        pass
+    candidates.append(os.environ.get("OPENAI_API_KEY"))
+    for raw in candidates:
+        key = _normalize_secret(raw)
+        if key:
+            return key
+    return None
 
 
-@st.cache_resource
 def openai_client(api_key: str) -> OpenAI:
+    # Do not cache: stale clients keep expired keys after Secrets updates.
     return OpenAI(api_key=api_key)
+
+
+def key_status_label(api_key: str | None) -> str:
+    if not api_key:
+        return "missing"
+    if api_key.startswith("sk-"):
+        return f"loaded ({api_key[:7]}…{api_key[-4:]}, len={len(api_key)})"
+    return f"loaded (unexpected format, len={len(api_key)})"
+
+
+def format_openai_error(exc: Exception) -> str:
+    text = str(exc)
+    lower = text.lower()
+    if "401" in text or "invalid_api_key" in lower or "expired" in lower or "incorrect api key" in lower:
+        return (
+            f"{text}\n\n"
+            "OpenAI rejected this key. In Streamlit Cloud → App settings → Secrets, paste ONLY:\n"
+            'OPENAI_API_KEY = "sk-..."\n'
+            "Use a newly created key from platform.openai.com/api-keys, click Save, "
+            "then ⋮ → Reboot app. Do not reuse an expired/revoked key."
+        )
+    return text
 
 
 @st.cache_resource
@@ -241,9 +290,13 @@ with st.sidebar:
         help="Handbook files stay in English. Only the chat answer is translated.",
     )
     if api_key:
-        st.success("OpenAI API key loaded from secrets (not stored in code).")
+        st.success(f"OpenAI API key {key_status_label(api_key)}")
+        st.caption("If OpenAI still returns 401/expired: create a brand-new key, update Secrets, then Reboot app.")
     else:
-        st.error("OpenAI API key not found. Add OPENAI_API_KEY to .streamlit/secrets.toml")
+        st.error(
+            "OpenAI API key not found. In Streamlit Cloud → Settings → Secrets use exactly:\n"
+            'OPENAI_API_KEY = "sk-..."'
+        )
     st.metric("Handbook files", len(list(DOCS_DIR.glob('*.txt'))) if DOCS_DIR.exists() else 0)
     st.metric("Prepared chunks", len(records))
     st.metric("Stored in ChromaDB", collection.count())
@@ -263,11 +316,16 @@ with st.sidebar:
         else:
             try:
                 with st.spinner("Embedding handbook chunks once and saving to ChromaDB..."):
-                    count = ingest(client, collection, records)
+                    # Rebuild client from current secrets in case Secrets were just updated.
+                    fresh_key = read_api_key()
+                    if not fresh_key:
+                        raise RuntimeError("OPENAI_API_KEY missing from secrets after reload.")
+                    fresh_client = openai_client(fresh_key)
+                    count = ingest(fresh_client, collection, records)
                 st.success(f"Stored {count} chunks. Questions will embed only the query, not the documents.")
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not build the knowledge base: {exc}")
+                st.error(f"Could not build the knowledge base: {format_openai_error(exc)}")
     if st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
@@ -298,7 +356,7 @@ if question:
             sources: list[dict[str, Any]] = []
             st.write(answer)
         elif client is None:
-            answer = "The OpenAI API key is missing or invalid. Add it in Streamlit secrets."
+            answer = "The OpenAI API key is missing or invalid. Add it in Streamlit secrets, Save, then Reboot the app."
             sources = []
             st.error(answer)
         elif collection.count() == 0:
@@ -308,9 +366,13 @@ if question:
         else:
             try:
                 with st.spinner("Searching the handbook..."):
-                    hit = retrieve(client, collection, question)
-                    answer = generate_answer(client, question, hit["accepted"])
-                    answer = maybe_translate_answer(client, answer, answer_language)
+                    fresh_key = read_api_key()
+                    if not fresh_key:
+                        raise RuntimeError("OPENAI_API_KEY missing from secrets.")
+                    fresh_client = openai_client(fresh_key)
+                    hit = retrieve(fresh_client, collection, question)
+                    answer = generate_answer(fresh_client, question, hit["accepted"])
+                    answer = maybe_translate_answer(fresh_client, answer, answer_language)
                     sources = hit["accepted"]
                 st.write(answer)
                 if sources:
@@ -328,7 +390,7 @@ if question:
                             f"retrieval {hit['total_s']:.3f}s"
                         )
             except Exception as exc:
-                answer = f"Something went wrong while answering: {exc}"
+                answer = f"Something went wrong while answering: {format_openai_error(exc)}"
                 sources = []
                 st.error(answer)
 

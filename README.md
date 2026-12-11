@@ -29,12 +29,19 @@ numpy
 
 ## Secrets (do not commit)
 
-Put the OpenAI key only in Streamlit secrets (local or Cloud):
+Put the OpenAI key only in Streamlit secrets (local or Cloud). Exact TOML:
 
 ```toml
-# .streamlit/secrets.toml  — gitignored
-OPENAI_API_KEY = "your-key-here"
+OPENAI_API_KEY = "sk-proj-..."
 ```
+
+On Streamlit Community Cloud after changing Secrets:
+
+1. Click **Save**
+2. App menu **⋮ → Reboot app** (required — old/expired keys stay active until reboot)
+3. Hard-refresh the browser tab
+
+If OpenAI returns **401 / expired**, create a **new** key at https://platform.openai.com/api-keys (do not reuse the old one), paste it into Secrets, Save, then Reboot again.
 
 Never commit `.streamlit/secrets.toml`, `.env`, API keys, or passwords.
 
