@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
 import re
 import time
-from pathlib import Path
 from typing import Any
 
 import chromadb
 import streamlit as st
 from openai import OpenAI
+
+from document_processing import load_chunks, resolve_docs_dir
+
+logger = logging.getLogger(__name__)
 
 APP_NAME = "Translation Practice Assistant"
 APP_PURPOSE = (
@@ -29,16 +35,6 @@ FALLBACK_VI = (
     "Tôi không tìm thấy đủ thông tin liên quan trong các tài liệu được cung cấp "
     "để trả lời câu hỏi đó một cách đáng tin cậy."
 )
-def resolve_docs_dir() -> Path:
-    here = Path(__file__).resolve().parent
-    for name in ("capstone_docs", "docs"):
-        path = here / name
-        if path.exists() and any(path.glob("*.txt")):
-            return path
-    if any(here.glob("0*.txt")):
-        return here
-    return here / "docs"
-
 
 DOCS_DIR = resolve_docs_dir()
 CHROMA_PATH = "./capstone_chroma_db"
@@ -47,110 +43,116 @@ EMBEDDING_MODEL = "text-embedding-3-small"
 GENERATION_MODEL = "gpt-5-mini"
 CHUNK_SIZE = 450
 CHUNK_OVERLAP = 80
-TOP_K = 5
+TOP_K = 3
 DISTANCE_THRESHOLD = 1.20
 
 
 st.set_page_config(page_title=APP_NAME, page_icon="📚", layout="wide")
 
 
+def _normalize_secret(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().strip('"').strip("'")
+    if not text or text.lower() in {"your-key-here", "sk-...", "none", "null"}:
+        return None
+    return text
+
+
 def read_api_key() -> str | None:
+    """Load OpenAI key from Streamlit secrets or environment (never from source)."""
+    candidates: list[Any] = []
     try:
-        key = st.secrets.get("OPENAI_API_KEY")
+        secrets = st.secrets
+        candidates.append(secrets.get("OPENAI_API_KEY"))
+        # Common alternate layouts people paste into Cloud Secrets
+        if "openai" in secrets:
+            openai_block = secrets["openai"]
+            if hasattr(openai_block, "get"):
+                candidates.append(openai_block.get("api_key"))
+                candidates.append(openai_block.get("OPENAI_API_KEY"))
+            elif isinstance(openai_block, dict):
+                candidates.append(openai_block.get("api_key"))
+                candidates.append(openai_block.get("OPENAI_API_KEY"))
+            else:
+                candidates.append(openai_block)
     except Exception:
-        return None
-    if not key or not str(key).strip():
-        return None
-    return str(key).strip()
+        pass
+    candidates.append(os.environ.get("OPENAI_API_KEY"))
+    for raw in candidates:
+        key = _normalize_secret(raw)
+        if key:
+            return key
+    return None
 
 
-def clean_text(text: str) -> str:
-    text = text.replace("\u00a0", " ").replace("\x00", "")
-    text = text.replace("Translation Practice Handbook", "")
-    lines = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.isdigit():
-            continue
-        if stripped.lower().startswith("source:"):
-            continue
-        lines.append(line)
-    text = "\n".join(lines)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"(?<!\n)\n(?=[a-z])", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-def parse_section(raw: str, fallback: str) -> str:
-    for line in raw.splitlines():
-        if line.lower().startswith("section:"):
-            return line.split(":", 1)[1].strip()
-    return fallback
-
-
-def split_with_overlap(text: str, size: int, overlap: int) -> list[str]:
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    pieces: list[str] = []
-    for para in paragraphs:
-        if len(para) <= size:
-            pieces.append(para)
-            continue
-        start = 0
-        while start < len(para):
-            end = min(start + size, len(para))
-            pieces.append(para[start:end].strip())
-            if end == len(para):
-                break
-            start = max(0, end - overlap)
-    chunks: list[str] = []
-    for i, piece in enumerate(pieces):
-        if i == 0:
-            chunks.append(piece)
-            continue
-        prefix = pieces[i - 1][-overlap:] if overlap else ""
-        merged = f"{prefix} {piece}".strip() if prefix else piece
-        chunks.append(merged)
-    return [c for c in chunks if c]
-
-
-def load_chunks() -> tuple[list[dict[str, Any]], list[str]]:
-    records: list[dict[str, Any]] = []
-    errors: list[str] = []
-    if not DOCS_DIR.exists():
-        return [], [f"Document folder not found: {DOCS_DIR}"]
-    paths = sorted(DOCS_DIR.glob("*.txt"))
-    if not paths:
-        return [], [f"No .txt files in {DOCS_DIR}"]
-    for page, path in enumerate(paths, start=1):
-        try:
-            raw = path.read_text(encoding="utf-8")
-        except Exception as exc:
-            errors.append(f"Could not read {path.name}: {exc}")
-            continue
-        if not raw.strip():
-            errors.append(f"{path.name} is empty.")
-            continue
-        section = parse_section(raw, path.stem.replace("_", " "))
-        cleaned = clean_text(raw)
-        parts = split_with_overlap(cleaned, CHUNK_SIZE, CHUNK_OVERLAP)
-        for index, part in enumerate(parts, start=1):
-            chunk_id = f"{path.stem}_{index:02d}"
-            records.append(
-                {
-                    "id": chunk_id,
-                    "text": part,
-                    "source": path.name,
-                    "section": section,
-                    "page": page,
-                }
-            )
-    return records, errors
-
-
-@st.cache_resource
 def openai_client(api_key: str) -> OpenAI:
+    # Do not cache: stale clients keep expired keys after Secrets updates.
     return OpenAI(api_key=api_key)
+
+
+def key_fingerprint(api_key: str | None) -> str:
+    """Safe identity for the loaded secret (not reversible to the key)."""
+    if not api_key:
+        return "none"
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:10]
+    prefix = "sk-proj" if api_key.startswith("sk-proj-") else ("sk" if api_key.startswith("sk-") else "other")
+    return f"{prefix}:{digest}:len{len(api_key)}"
+
+
+def key_status_label(api_key: str | None) -> str:
+    if not api_key:
+        return "missing"
+    # Never print key characters on a public Streamlit page.
+    if api_key.startswith("sk-"):
+        return f"loaded from secrets ({key_fingerprint(api_key)})"
+    return f"loaded from secrets (unexpected format; {key_fingerprint(api_key)})"
+
+
+def _redact_secrets(text: str) -> str:
+    # Redact OpenAI-style secrets and long bearer-looking tokens.
+    text = re.sub(r"sk-[A-Za-z0-9_\-]{8,}", "[redacted]", text)
+    text = re.sub(r"(?i)(api[_-]?key|token|bearer)\s*[:=]\s*\S+", r"\1=[redacted]", text)
+    return text
+
+
+def format_openai_error(exc: Exception) -> str:
+    """Map failures to safe UI text; log full details server-side only."""
+    text = str(exc)
+    lower = text.lower()
+    logger.exception("App failure while talking to OpenAI or building the knowledge base")
+    if (
+        "401" in text
+        or "invalid_api_key" in lower
+        or "expired" in lower
+        or "incorrect api key" in lower
+        or "missing from secrets" in lower
+    ):
+        return (
+            "OpenAI rejected the API key (unauthorized/expired/missing). "
+            "In Streamlit Cloud → App settings → Secrets, set ONLY:\n"
+            'OPENAI_API_KEY = "sk-..."\n'
+            "Use a newly created key from platform.openai.com/api-keys, click Save, "
+            "then ⋮ → Reboot app. Do not reuse an expired/revoked key."
+        )
+    if "429" in text or "rate limit" in lower or "quota" in lower or "insufficient_quota" in lower:
+        return (
+            "OpenAI rate limit or quota was hit. Wait a moment, check billing/usage "
+            "on platform.openai.com, then try again."
+        )
+    if "timeout" in lower or "timed out" in lower:
+        return "The request timed out. Try again in a moment."
+    if "model" in lower and ("not found" in lower or "does not exist" in lower or "access" in lower):
+        return (
+            "The configured OpenAI model is unavailable for this account. "
+            "Check model access on platform.openai.com, then retry."
+        )
+    if "chroma" in lower:
+        return "The local vector store failed. Reboot the app and click Build / refresh knowledge base."
+    safe = _redact_secrets(text)
+    if len(safe) > 280:
+        safe = safe[:280] + "…"
+    return f"{type(exc).__name__}: {safe}"
 
 
 @st.cache_resource
@@ -319,7 +321,7 @@ if "messages" not in st.session_state:
 
 api_key = read_api_key()
 client = openai_client(api_key) if api_key else None
-records, load_errors = load_chunks()
+records, load_errors = load_chunks(DOCS_DIR, CHUNK_SIZE, CHUNK_OVERLAP)
 collection = chroma_collection(CHROMA_PATH, COLLECTION_NAME)
 
 st.title(f"📚 {APP_NAME}")
@@ -335,9 +337,26 @@ with st.sidebar:
         help="Handbook files stay in English. Only the chat answer is translated.",
     )
     if api_key:
-        st.success("OpenAI API key loaded from secrets (not stored in code).")
+        st.success(f"OpenAI API key {key_status_label(api_key)}")
+        st.caption(
+            "Fingerprint changes only when Streamlit Secrets actually change. "
+            "If it stays the same after Save+Reboot, the new key was not applied."
+        )
     else:
-        st.error("OpenAI API key not found. Add OPENAI_API_KEY to .streamlit/secrets.toml")
+        st.error(
+            "OpenAI API key not found. In Streamlit Cloud → Settings → Secrets use exactly:\n"
+            'OPENAI_API_KEY = "sk-..."'
+        )
+    if st.button("Test OpenAI connection"):
+        if not api_key:
+            st.error("No key loaded from secrets.")
+        else:
+            try:
+                probe = openai_client(api_key)
+                probe.embeddings.create(model=EMBEDDING_MODEL, input="ping")
+                st.success(f"OpenAI OK ({key_fingerprint(api_key)}). You can Build the knowledge base.")
+            except Exception as exc:
+                st.error(format_openai_error(exc))
     st.metric("Handbook files", len(list(DOCS_DIR.glob('*.txt'))) if DOCS_DIR.exists() else 0)
     st.metric("Prepared chunks", len(records))
     st.metric("Stored in ChromaDB", collection.count())
@@ -357,11 +376,16 @@ with st.sidebar:
         else:
             try:
                 with st.spinner("Embedding handbook chunks once and saving to ChromaDB..."):
-                    count = ingest(client, collection, records)
+                    # Rebuild client from current secrets in case Secrets were just updated.
+                    fresh_key = read_api_key()
+                    if not fresh_key:
+                        raise RuntimeError("OPENAI_API_KEY missing from secrets after reload.")
+                    fresh_client = openai_client(fresh_key)
+                    count = ingest(fresh_client, collection, records)
                 st.success(f"Stored {count} chunks. Questions will embed only the query, not the documents.")
                 st.rerun()
             except Exception as exc:
-                st.error(f"Could not build the knowledge base: {exc}")
+                st.error(f"Could not build the knowledge base: {format_openai_error(exc)}")
     if st.button("Clear chat"):
         st.session_state.messages = []
         st.rerun()
@@ -392,7 +416,7 @@ if question:
             sources: list[dict[str, Any]] = []
             st.write(answer)
         elif client is None:
-            answer = "The OpenAI API key is missing or invalid. Add it in Streamlit secrets."
+            answer = "The OpenAI API key is missing or invalid. Add it in Streamlit secrets, Save, then Reboot the app."
             sources = []
             st.error(answer)
         elif collection.count() == 0:
@@ -402,9 +426,13 @@ if question:
         else:
             try:
                 with st.spinner("Searching the handbook..."):
-                    hit = retrieve(client, collection, question)
-                    answer = generate_answer(client, question, hit["accepted"])
-                    answer = maybe_translate_answer(client, answer, answer_language)
+                    fresh_key = read_api_key()
+                    if not fresh_key:
+                        raise RuntimeError("OPENAI_API_KEY missing from secrets.")
+                    fresh_client = openai_client(fresh_key)
+                    hit = retrieve(fresh_client, collection, question)
+                    answer = generate_answer(fresh_client, question, hit["accepted"])
+                    answer = maybe_translate_answer(fresh_client, answer, answer_language)
                     sources = hit["accepted"]
                 st.write(answer)
                 if sources:
@@ -422,7 +450,7 @@ if question:
                             f"retrieval {hit['total_s']:.3f}s"
                         )
             except Exception as exc:
-                answer = f"Something went wrong while answering: {exc}"
+                answer = f"Something went wrong while answering: {format_openai_error(exc)}"
                 sources = []
                 st.error(answer)
 
